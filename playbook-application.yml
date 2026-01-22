@@ -1,0 +1,123 @@
+- name: Deploy Spring Petclinic
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    remote_dir: /home/ing/spring-petclinic
+    image_name: "petclinic:pi"
+    repo_url: "https://github.com/spring-projects/spring-petclinic"
+    repo_version: "main"
+    java_home: "/usr/lib/jvm/java-17-openjdk-arm64"
+    docker_repo_dist: "{{ ansible_distribution_release }}"
+    docker_keyring_path: "/etc/apt/keyrings/docker.asc"
+    docker_arch: "{{ 'arm64' if ansible_architecture in ['aarch64','arm64'] else ansible_architecture }}"
+    docker_repo: "deb [arch={{ docker_arch }} signed-by={{ docker_keyring_path }}] https://download.docker.com/linux/ubuntu {{ docker_repo_dist }} stable"
+
+  tasks:
+    - name: Ensure base packages exist
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - git
+          - openjdk-17-jdk
+        state: present
+
+    - name: Ensure apt keyrings directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker GPG key 
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: "{{ docker_keyring_path }}"
+        mode: "0644"
+
+    - name: Add Docker apt repository
+      ansible.builtin.apt_repository:
+        repo: "{{ docker_repo }}"
+        state: present
+        filename: docker
+
+    - name: Install Docker CE + plugins
+      become: true
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+      register: apt_result
+      retries: 20
+      delay: 15
+      until: apt_result is succeeded
+
+    - name: Ensure Docker service is enabled and running
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Ensure user 'ing' is in docker group
+      ansible.builtin.user:
+        name: ing
+        groups: docker
+        append: true
+
+    - name: Ensure remote app directory exists and is owned by ing
+      ansible.builtin.file:
+        path: "{{ remote_dir }}"
+        state: directory
+        owner: ing
+        group: ing
+        mode: "0755"
+
+    - name: Checkout / update spring-petclinic repository
+      become: false
+      ansible.builtin.git:
+        repo: "{{ repo_url }}"
+        dest: "{{ remote_dir }}"
+        version: "{{ repo_version }}"
+        force: true
+
+    - name: Copy docker-compose-app.yml to target 
+      become: false
+      ansible.builtin.copy:
+        src: "./docker-compose-app.yml"
+        dest: "{{ remote_dir }}/docker-compose-app.yml"
+        mode: "0644"
+
+    - name: Build Petclinic via Maven wrapper
+      become: true
+      ansible.builtin.command: >
+        ./mvnw -DskipTests spring-boot:build-image
+        -Dspring-boot.build-image.imageName={{ image_name }}
+      args:
+        chdir: "{{ remote_dir }}"
+      environment:
+        JAVA_HOME: "{{ java_home }}"
+        PATH: "{{ java_home }}/bin:{{ ansible_env.PATH }}"
+
+    - name: Run docker compose
+      become: true
+      ansible.builtin.command: docker compose -f docker-compose-app.yml up -d --remove-orphans
+      args:
+        chdir: "{{ remote_dir }}"
+
+    - name: Show running containers
+      become: true
+      ansible.builtin.command: docker ps
+      register: docker_ps
+
+    - name: Print docker ps
+      ansible.builtin.debug:
+        var: docker_ps.stdout_lines

@@ -1,0 +1,94 @@
+---
+- name: Add Prometheus registry dependency, rebuild image, restart app
+  hosts: all
+  become: true
+
+  vars:
+    app_user: ing
+    repo_dir: /home/ing/spring-petclinic
+    pom_path: "{{ repo_dir }}/pom.xml"
+    compose_file: "{{ repo_dir }}/docker-compose-app.yml"
+    image_name: "petclinic:pi"
+
+    dep_group: "io.micrometer"
+    dep_artifact: "micrometer-registry-prometheus"
+
+  tasks:
+    - name: check pom.xml exists
+      stat:
+        path: "{{ pom_path }}"
+      register: pom_stat
+
+    - name: Fail if pom.xml missing
+      fail:
+        msg: "pom.xml not found at {{ pom_path }}"
+      when: not pom_stat.stat.exists
+
+    - name: Insert micrometer prometheus dependency
+      become_user: "{{ app_user }}"
+      shell: |
+        set -euo pipefail
+
+        POM="{{ pom_path }}"
+
+        # If already present after cleanup (unlikely), do nothing
+        if grep -q "<artifactId>{{ dep_artifact }}</artifactId>" "$POM"; then
+          exit 0
+        fi
+
+
+        awk '
+          BEGIN { inserted=0; in_deps=0; before_build=1 }
+          /<build>/ { before_build=0 }
+          before_build && /<dependencies>/ && inserted==0 { in_deps=1 }
+          {
+            if (before_build && in_deps==1 && inserted==0 && $0 ~ /^[[:space:]]*<\/dependencies>[[:space:]]*$/) {
+              print "    <dependency>";
+              print "      <groupId>{{ dep_group }}</groupId>";
+              print "      <artifactId>{{ dep_artifact }}</artifactId>";
+              print "    </dependency>";
+              inserted=1;
+            }
+            print $0
+          }
+          END { if (inserted==0) exit 2 }
+        ' "$POM" > "$POM.tmp"
+
+        mv "$POM.tmp" "$POM"
+      args:
+        executable: /bin/bash
+
+    - name: repo is owned by app user
+      become: true
+      file:
+        path: "{{ repo_dir }}"
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        recurse: true
+
+
+    - name: Rebuild petclinic image
+      become_user: "{{ app_user }}"
+      shell: |
+        set -euxo pipefail
+        cd "{{ repo_dir }}"
+        ./mvnw -DskipTests spring-boot:build-image -Dspring-boot.build-image.imageName="{{ image_name }}"
+      args:
+        executable: /bin/bash
+
+    - name: Restart app 
+      shell: |
+        set -euxo pipefail
+        cd "{{ repo_dir }}"
+        docker compose -f "{{ compose_file }}" up -d --force-recreate app
+      args:
+        executable: /bin/bash
+
+    - name: Wait for app 
+      wait_for:
+        host: 127.0.0.1
+        port: 8080
+        delay: 2
+        timeout: 180
+
+

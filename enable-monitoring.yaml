@@ -1,0 +1,35 @@
+trigger: none
+
+pool:
+  name: Default
+
+parameters:
+  - name: MON_HOST
+    displayName: "Application host"
+    type: string
+
+variables:
+  - group: SECRETS
+  - name: MON_PORT
+    value: "22"
+  - name: MON_USER
+    value: "ing"
+
+steps:
+  - checkout: self
+    displayName: "Checkout repository"
+
+  - bash: |
+      set -euxo pipefail
+      ANSIBLE_HOST_KEY_CHECKING=False \
+      ansible-playbook -vv \
+        -i "${{ parameters.MON_HOST }}," \
+        -u "${MON_USER}" \
+        -e "ansible_port=${MON_PORT}" \
+        -e "ansible_ssh_pass=${SSH_PASSWORD}" \
+        -e "ansible_become_pass=${BECOME_PASS}" \
+        playbook-enable-monitoring.yml
+    displayName: "Enable monitoring in App"
+    env:
+      SSH_PASSWORD: $(SSH_PASSWORD)
+      BECOME_PASS: $(BECOME_PASS)
